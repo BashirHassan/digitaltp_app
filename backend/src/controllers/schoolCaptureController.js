@@ -72,6 +72,17 @@ const schemas = {
     body: z.object({ supervisor_id: z.coerce.number().int().positive('Supervisor is required') }),
   }),
 
+  // Voiding an approved capture so the same supervisor can record it again
+  nullify: z.object({
+    body: z.object({
+      parts: z
+        .array(z.enum(['location', 'principal']))
+        .min(1, 'Choose what to nullify')
+        .transform((parts) => [...new Set(parts)]),
+      reason: z.string().trim().min(5, 'Give a reason (at least 5 characters)').max(500),
+    }),
+  }),
+
   // One form: the location (GPS only) and the principal's details go in together.
   // Which parts are needed depends on what the school still lacks - the handler
   // decides that - but a part that is sent must be complete.
@@ -884,6 +895,180 @@ const cancelAssignment = async (req, res, next) => {
   }
 };
 
+// ----------------------------------------------------------------------------
+// Nullify an approved capture so the same supervisor can record it again
+// ----------------------------------------------------------------------------
+
+const NULLIFY_PARTS = {
+  location: { table: 'school_location_update_requests', label: 'Location' },
+  principal: { table: 'school_principal_update_requests', label: 'Principal details' },
+};
+
+const sameText = (a, b) => String(a || '').trim().toUpperCase() === String(b || '').trim().toUpperCase();
+
+/**
+ * Put the school's point back to what was on file before `request` moved it. Only
+ * when the school still holds exactly the point this request set - if a later
+ * approval has moved it since, that newer point is not ours to undo.
+ */
+async function revertLocation(conn, request) {
+  const [rows] = await conn.execute(
+    'SELECT ST_Latitude(location) AS latitude, ST_Longitude(location) AS longitude FROM master_schools WHERE id = ? FOR UPDATE',
+    [request.master_school_id]
+  );
+  const current = rows[0];
+  const latitude = toNumber(current?.latitude);
+  const longitude = toNumber(current?.longitude);
+  const stillOurs =
+    latitude !== null &&
+    longitude !== null &&
+    Math.abs(latitude - Number(request.proposed_latitude)) < 1e-6 &&
+    Math.abs(longitude - Number(request.proposed_longitude)) < 1e-6;
+  if (!stillOurs) return false;
+
+  const previousLat = toNumber(request.previous_latitude);
+  const previousLng = toNumber(request.previous_longitude);
+  const hasPrevious = previousLat !== null && previousLng !== null;
+
+  // Whoever verified the school before this request keeps the credit; with nobody
+  // before it the school goes back to "no verified location".
+  const [earlier] = await conn.execute(
+    `SELECT reviewed_at, institution_id FROM school_location_update_requests
+     WHERE master_school_id = ? AND status = 'approved' AND reviewed_at IS NOT NULL AND id <> ?
+     ORDER BY reviewed_at DESC, id DESC LIMIT 1`,
+    [request.master_school_id, request.id]
+  );
+  const verified = hasPrevious ? earlier[0] : null;
+
+  await conn.execute(
+    `UPDATE master_schools
+     SET location = ${hasPrevious ? 'ST_GeomFromText(?, 4326)' : 'NULL'},
+         location_updated_at = ?, location_updated_by_institution_id = ?, updated_at = NOW()
+     WHERE id = ?`,
+    [
+      ...(hasPrevious ? [`POINT(${previousLat} ${previousLng})`] : []),
+      verified?.reviewed_at || null,
+      verified?.institution_id || null,
+      request.master_school_id,
+    ]
+  );
+  return true;
+}
+
+/** Same idea for the principal: restore the details on file before this request, if it is still the current record. */
+async function revertPrincipal(conn, request) {
+  const [rows] = await conn.execute('SELECT principal_name, principal_phone FROM master_schools WHERE id = ? FOR UPDATE', [
+    request.master_school_id,
+  ]);
+  const current = rows[0];
+  if (
+    !current ||
+    !sameText(current.principal_name, request.proposed_principal_name) ||
+    !sameText(current.principal_phone, request.proposed_principal_phone)
+  ) {
+    return false;
+  }
+  await conn.execute('UPDATE master_schools SET principal_name = ?, principal_phone = ?, updated_at = NOW() WHERE id = ?', [
+    request.previous_principal_name || null,
+    request.previous_principal_phone || null,
+    request.master_school_id,
+  ]);
+  return true;
+}
+
+/**
+ * POST /:institutionId/school-capture/assignments/:id/nullify
+ *
+ * Supervisors are paid per captured school, and some record the point at home or
+ * away from the school. This voids the supervisor's approved submission so they
+ * can capture it again: the request becomes 'rejected' (the state the capture form
+ * already knows how to recapture from), with the reason shown to the supervisor,
+ * and the school's point/principal is put back if this submission is still what
+ * the school holds. Every nullification is written to the append-only timeline.
+ */
+const nullifyCapture = async (req, res, next) => {
+  try {
+    const institutionId = instId(req);
+    const assignment = await loadAssignment(institutionId, req.params.id);
+    if (assignment.status !== 'active') throw new ValidationError('Only active assignments can be nullified');
+    const { parts, reason } = req.body;
+
+    const outcome = await transaction(async (conn) => {
+      const nullified = [];
+      const skipped = [];
+      const events = [];
+
+      for (const part of parts) {
+        const { table, label } = NULLIFY_PARTS[part];
+        // The assigned supervisor's own newest approved submission - the same record the progress status is read from
+        const [found] = await conn.execute(
+          `SELECT * FROM ${table}
+           WHERE master_school_id = ? AND session_id = ? AND institution_id = ?
+             AND submitted_by_user_id = ? AND status = 'approved'
+           ORDER BY created_at DESC, id DESC LIMIT 1 FOR UPDATE`,
+          [assignment.master_school_id, assignment.session_id, institutionId, assignment.supervisor_id]
+        );
+        const request = found[0];
+        if (!request) {
+          skipped.push(part);
+          continue;
+        }
+
+        const [marked] = await conn.execute(
+          `UPDATE ${table}
+           SET status = 'rejected', rejection_reason = ?, reviewed_by = ?, reviewed_at = NOW()
+           WHERE id = ? AND institution_id = ? AND status = 'approved'`,
+          [`Nullified for recapture: ${reason}`, req.user.id, request.id, institutionId]
+        );
+        if (marked.affectedRows === 0) throw new ConflictError('This submission has already changed. Refresh and try again.');
+
+        const reverted = part === 'location' ? await revertLocation(conn, request) : await revertPrincipal(conn, request);
+        nullified.push({ part, request_id: request.id, reverted });
+
+        events.push({
+          institutionId,
+          sessionId: assignment.session_id,
+          assignmentId: assignment.id,
+          institutionSchoolId: request.institution_school_id,
+          supervisorId: assignment.supervisor_id,
+          actorUserId: req.user.id,
+          actorType: 'admin',
+          eventType: 'request_nullified',
+          requestType: part,
+          requestId: request.id,
+          summary: `${label} nullified for recapture`,
+          metadata:
+            part === 'location'
+              ? {
+                  reason,
+                  record_restored: reverted,
+                  nullified_latitude: toNumber(request.proposed_latitude),
+                  nullified_longitude: toNumber(request.proposed_longitude),
+                  risk_level: request.risk_level || null,
+                }
+              : { reason, record_restored: reverted },
+          ...requestContext(req),
+        });
+      }
+
+      if (nullified.length === 0) {
+        throw new ValidationError('This supervisor has no approved submission for this school to nullify');
+      }
+      await insertEvents(conn, events);
+      return { nullified, skipped };
+    });
+
+    const names = outcome.nullified.map((n) => NULLIFY_PARTS[n.part].label.toLowerCase()).join(' and ');
+    res.json({
+      success: true,
+      message: `Nullified the ${names}. The supervisor can now record it again.`,
+      data: outcome,
+    });
+  } catch (error) {
+    next(error);
+  }
+};
+
 /** GET /:institutionId/school-capture/batches */
 const getBatches = async (req, res, next) => {
   try {
@@ -1652,6 +1837,7 @@ module.exports = {
   getActivityLog,
   reassignAssignment,
   cancelAssignment,
+  nullifyCapture,
   getBatches,
   rollbackBatch,
   // Supervisor

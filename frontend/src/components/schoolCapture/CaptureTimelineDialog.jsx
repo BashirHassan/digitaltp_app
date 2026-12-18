@@ -30,6 +30,7 @@ const EVENT_STYLES = {
   principal_submitted: { dot: 'bg-purple-500', label: 'Principal submitted' },
   request_approved: { dot: 'bg-green-500', label: 'Approved' },
   request_rejected: { dot: 'bg-red-500', label: 'Rejected' },
+  request_nullified: { dot: 'bg-orange-500', label: 'Nullified for recapture' },
 };
 
 const PROGRESS_LABELS = {
@@ -262,7 +263,7 @@ function PrincipalBody({ event }) {
 
 function ReviewBody({ event }) {
   const m = event.metadata || {};
-  const note = m.rejection_reason || m.admin_notes;
+  const note = m.reason || m.rejection_reason || m.admin_notes;
   return (
     <div className="mt-1 space-y-1">
       {event.request_type && <p className="text-xs text-gray-500">On the {event.request_type} request</p>}
@@ -282,7 +283,7 @@ function TimelineEvent({ event, isLast }) {
   let body = null;
   if (event.event_type === 'location_submitted') body = <LocationBody event={event} />;
   else if (event.event_type === 'principal_submitted') body = <PrincipalBody event={event} />;
-  else if (event.event_type === 'request_approved' || event.event_type === 'request_rejected') body = <ReviewBody event={event} />;
+  else if (['request_approved', 'request_rejected', 'request_nullified'].includes(event.event_type)) body = <ReviewBody event={event} />;
 
   const highlight = event.event_type === 'location_submitted' && m.risk_level === 'high';
 

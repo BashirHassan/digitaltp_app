@@ -77,6 +77,15 @@ export const schoolCaptureApi = {
   cancel: (id) => apiClient.delete(`${getBasePath()}/assignments/${id}`),
 
   /**
+   * Void the supervisor's APPROVED submission so they can record it again (e.g. captured
+   * at home, not at the school). The school's point/principal is put back if it still
+   * holds that submission. Head of TP / super admin only.
+   * @param {number} id - assignment id
+   * @param {{parts: Array<'location'|'principal'>, reason: string}} body
+   */
+  nullify: (id, body) => apiClient.post(`${getBasePath()}/assignments/${id}/nullify`, body),
+
+  /**
    * Everything that happened on one assignment, oldest first: assignment, each
    * submission with its GPS evidence + risk flags, and how it was reviewed.
    * -> data: { assignment, events: [Event], totals: { events, location_submissions, flagged } }

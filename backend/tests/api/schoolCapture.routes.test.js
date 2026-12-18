@@ -25,6 +25,7 @@ const ADMIN_ROUTES = [
   { path: '/:institutionId/school-capture/assignments/:id/timeline', method: 'get' },
   { path: '/:institutionId/school-capture/activity', method: 'get' },
   { path: '/:institutionId/school-capture/assignments/:id', method: 'delete' },
+  { path: '/:institutionId/school-capture/assignments/:id/nullify', method: 'post' },
   { path: '/:institutionId/school-capture/batches', method: 'get' },
   { path: '/:institutionId/school-capture/batches/:batchId/rollback', method: 'post' },
 ];
@@ -100,6 +101,7 @@ describe('school-capture routes: validation is wired to the write endpoints', ()
     { path: '/:institutionId/school-capture/execute', method: 'post' },
     { path: '/:institutionId/school-capture/assignments/bulk', method: 'post' },
     { path: '/:institutionId/school-capture/assignments/:id', method: 'patch' },
+    { path: '/:institutionId/school-capture/assignments/:id/nullify', method: 'post' },
     { path: '/:institutionId/school-capture/my-schools/:assignmentId/capture', method: 'post' },
   ])('$method $path has a validate() step before its handler', (route) => {
     const stack = layerFor(route).route.stack;
@@ -121,6 +123,23 @@ describe('schemas', () => {
   it('preview defaults to an LGA run over schools missing data', () => {
     const parsed = schemas.preview.parse({ body: { session_id: '4' } });
     expect(parsed.body).toMatchObject({ session_id: 4, mode: 'lga', scope: 'missing_any', shuffle_salt: 0 });
+  });
+
+  describe('nullify', () => {
+    const parse = (body) => schemas.nullify.safeParse({ body });
+
+    it('needs a reason and at least one part', () => {
+      expect(parse({ parts: ['location'], reason: 'Recorded at home' }).success).toBe(true);
+      expect(parse({ parts: ['location'] }).success).toBe(false);
+      expect(parse({ parts: ['location'], reason: '  no ' }).success).toBe(false);
+      expect(parse({ parts: [], reason: 'Recorded at home' }).success).toBe(false);
+    });
+
+    it('accepts only location and principal, once each', () => {
+      expect(parse({ parts: ['everything'], reason: 'Recorded at home' }).success).toBe(false);
+      const both = parse({ parts: ['location', 'principal', 'location'], reason: ' Recorded at home ' });
+      expect(both.data.body).toEqual({ parts: ['location', 'principal'], reason: 'Recorded at home' });
+    });
   });
 
   it('rejects an unknown mode or scope', () => {

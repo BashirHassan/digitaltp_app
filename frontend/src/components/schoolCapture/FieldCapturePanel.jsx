@@ -24,6 +24,7 @@ import {
   IconUsers,
   IconTimeline,
   IconAlertTriangle,
+  IconRefreshAlert,
 } from '@tabler/icons-react';
 import { schoolCaptureApi } from '../../api/schoolCapture';
 import { useToast } from '../../context/ToastContext';
@@ -32,6 +33,7 @@ import { Card, CardContent } from '../ui/Card';
 import { Button } from '../ui/Button';
 import { Badge } from '../ui/Badge';
 import { Select } from '../ui/Select';
+import { Textarea } from '../ui/Textarea';
 import { Dialog } from '../ui/Dialog';
 import { ConfirmDialog } from '../ui/ConfirmDialog';
 import { DataTable } from '../ui/DataTable';
@@ -74,6 +76,7 @@ const EVENT_TYPE_LABELS = {
   principal_submitted: 'Principal submitted',
   request_approved: 'Approved',
   request_rejected: 'Rejected',
+  request_nullified: 'Nullified for recapture',
 };
 
 const ACTIVITY_PAGE_SIZE = 20;
@@ -140,6 +143,9 @@ export default function FieldCapturePanel({ sessionId, sessions = [], onSessionC
   const [newSupervisorId, setNewSupervisorId] = useState('');
   const [cancelling, setCancelling] = useState(null);
   const [rollingBack, setRollingBack] = useState(null);
+  const [nullifying, setNullifying] = useState(null); // the assignment row
+  const [nullifyParts, setNullifyParts] = useState([]);
+  const [nullifyReason, setNullifyReason] = useState('');
   const [busy, setBusy] = useState(false);
   const [allSupervisors, setAllSupervisors] = useState([]);
   const [timelineId, setTimelineId] = useState(null);
@@ -275,6 +281,30 @@ export default function FieldCapturePanel({ sessionId, sessions = [], onSessionC
     }
   };
 
+  const openNullify = (row) => {
+    // Only what the supervisor actually has approved can be nullified; location is the usual reason
+    setNullifyParts(row.location_status === 'approved' ? ['location'] : ['principal']);
+    setNullifyReason('');
+    setNullifying(row);
+  };
+
+  const toggleNullifyPart = (part) =>
+    setNullifyParts((prev) => (prev.includes(part) ? prev.filter((p) => p !== part) : [...prev, part]));
+
+  const handleNullify = async () => {
+    setBusy(true);
+    try {
+      const res = await schoolCaptureApi.nullify(nullifying.id, { parts: nullifyParts, reason: nullifyReason.trim() });
+      toast.success(res.data?.message || 'Submission nullified');
+      setNullifying(null);
+      await load();
+    } catch (error) {
+      toast.error(errorMessage(error, 'Failed to nullify the submission'));
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const handleRollback = async () => {
     setBusy(true);
     try {
@@ -386,6 +416,20 @@ export default function FieldCapturePanel({ sessionId, sessions = [], onSessionC
             >
               <IconTimeline className="w-5 h-5" />
             </Button>
+            {(row.location_status === 'approved' || row.principal_status === 'approved') && (
+              <Button
+                variant="ghost"
+                size="icon"
+                title="Nullify approved submission (recapture)"
+                className="hover:text-orange-600"
+                onClick={(e) => {
+                  e.stopPropagation();
+                  openNullify(row);
+                }}
+              >
+                <IconRefreshAlert className="w-5 h-5" />
+              </Button>
+            )}
             <Button
               variant="ghost"
               size="icon"
@@ -492,68 +536,6 @@ export default function FieldCapturePanel({ sessionId, sessions = [], onSessionC
           <Button size="sm" variant="outline" onClick={load}>Retry</Button>
         </div>
       )}
-
-      {/* Per-supervisor summary */}
-      <Card>
-        <CardContent className="p-3 sm:p-4">
-          <h3 className="text-sm font-semibold text-gray-900 flex items-center gap-2 mb-3">
-            <IconUsers className="w-4 h-4 text-gray-500" />
-            Supervisor progress
-            <span className="text-xs font-normal text-gray-500">(location and principal shown as pending / approved)</span>
-          </h3>
-          {supervisorSummary.length === 0 ? (
-            <p className="text-sm text-gray-500 py-2">
-              {loading ? 'Loading…' : 'No supervisors have been assigned schools for this session yet.'}
-            </p>
-          ) : (
-            <div className="overflow-x-auto -mx-1">
-              <table className="w-full text-sm">
-                <thead>
-                  <tr className="text-left text-xs text-gray-500 border-b border-gray-200">
-                    <th className="px-2 py-2 font-medium">Supervisor</th>
-                    <th className="px-2 py-2 font-medium text-right">Schools</th>
-                    <th className="px-2 py-2 font-medium">Location</th>
-                    <th className="px-2 py-2 font-medium">Principal</th>
-                    <th className="px-2 py-2 font-medium text-right">Completed</th>
-                    <th className="px-2 py-2 font-medium text-right">Flagged</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-gray-100">
-                  {supervisorSummary.map((s) => (
-                    <tr key={s.supervisor_id}>
-                      <td className="px-2 py-2 font-medium text-gray-900">{s.supervisor_name}</td>
-                      <td className="px-2 py-2 text-right">{s.schools}</td>
-                      <td className="px-2 py-2"><SummaryCell pending={s.location_pending} approved={s.location_approved} /></td>
-                      <td className="px-2 py-2"><SummaryCell pending={s.principal_pending} approved={s.principal_approved} /></td>
-                      <td className="px-2 py-2 text-right">
-                        <span className="text-green-700 font-medium">{s.completed || 0}</span>
-                        <span className="text-gray-400"> / {s.schools}</span>
-                      </td>
-                      <td className="px-2 py-2 text-right">
-                        {s.flagged > 0 ? (
-                          <button
-                            type="button"
-                            className="inline-flex items-center gap-1 hover:underline"
-                            title="Show this supervisor's flagged assignments"
-                            onClick={() => setFilters((prev) => ({ ...prev, supervisor: String(s.supervisor_id), risk: 'flagged' }))}
-                          >
-                            <span className="text-amber-700 font-medium">{s.flagged}</span>
-                            {s.flagged_high > 0 && (
-                              <span className="rounded bg-red-100 px-1.5 text-xs font-semibold text-red-700">{s.flagged_high} high</span>
-                            )}
-                          </button>
-                        ) : (
-                          <span className="text-gray-400">0</span>
-                        )}
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-          )}
-        </CardContent>
-      </Card>
 
       {/* All assignments */}
       <div>
@@ -722,6 +704,68 @@ export default function FieldCapturePanel({ sessionId, sessions = [], onSessionC
         </CardContent>
       </Card>
 
+      {/* Per-supervisor summary - last on the page, scrolls inside a fixed height */}
+      <Card>
+        <CardContent className="p-3 sm:p-4">
+          <h3 className="text-sm font-semibold text-gray-900 flex items-center gap-2 mb-3">
+            <IconUsers className="w-4 h-4 text-gray-500" />
+            Supervisor progress
+            <span className="text-xs font-normal text-gray-500">(location and principal shown as pending / approved)</span>
+          </h3>
+          {supervisorSummary.length === 0 ? (
+            <p className="text-sm text-gray-500 py-2">
+              {loading ? 'Loading…' : 'No supervisors have been assigned schools for this session yet.'}
+            </p>
+          ) : (
+            <div className="max-h-96 overflow-auto -mx-1 rounded border border-gray-100">
+              <table className="w-full text-sm">
+                <thead className="sticky top-0 z-10 bg-gray-50 shadow-sm">
+                  <tr className="text-left text-xs text-gray-500">
+                    <th className="px-2 py-2 font-medium">Supervisor</th>
+                    <th className="px-2 py-2 font-medium text-right">Schools</th>
+                    <th className="px-2 py-2 font-medium">Location</th>
+                    <th className="px-2 py-2 font-medium">Principal</th>
+                    <th className="px-2 py-2 font-medium text-right">Completed</th>
+                    <th className="px-2 py-2 font-medium text-right">Flagged</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-gray-100">
+                  {supervisorSummary.map((s) => (
+                    <tr key={s.supervisor_id}>
+                      <td className="px-2 py-2 font-medium text-gray-900">{s.supervisor_name}</td>
+                      <td className="px-2 py-2 text-right">{s.schools}</td>
+                      <td className="px-2 py-2"><SummaryCell pending={s.location_pending} approved={s.location_approved} /></td>
+                      <td className="px-2 py-2"><SummaryCell pending={s.principal_pending} approved={s.principal_approved} /></td>
+                      <td className="px-2 py-2 text-right">
+                        <span className="text-green-700 font-medium">{s.completed || 0}</span>
+                        <span className="text-gray-400"> / {s.schools}</span>
+                      </td>
+                      <td className="px-2 py-2 text-right">
+                        {s.flagged > 0 ? (
+                          <button
+                            type="button"
+                            className="inline-flex items-center gap-1 hover:underline"
+                            title="Show this supervisor's flagged assignments"
+                            onClick={() => setFilters((prev) => ({ ...prev, supervisor: String(s.supervisor_id), risk: 'flagged' }))}
+                          >
+                            <span className="text-amber-700 font-medium">{s.flagged}</span>
+                            {s.flagged_high > 0 && (
+                              <span className="rounded bg-red-100 px-1.5 text-xs font-semibold text-red-700">{s.flagged_high} high</span>
+                            )}
+                          </button>
+                        ) : (
+                          <span className="text-gray-400">0</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </CardContent>
+      </Card>
+
       <CaptureTimelineDialog isOpen={!!timelineId} onClose={() => setTimelineId(null)} assignmentId={timelineId} />
 
       <AssignSchoolCaptureDialog
@@ -758,6 +802,68 @@ export default function FieldCapturePanel({ sessionId, sessions = [], onSessionC
                 <option key={s.id} value={s.id}>{s.name}</option>
               ))}
             </Select>
+          </div>
+        )}
+      </Dialog>
+
+      {/* Nullify an approved submission */}
+      <Dialog
+        isOpen={!!nullifying}
+        onClose={() => !busy && setNullifying(null)}
+        title="Nullify approved submission"
+        width="md"
+        footer={
+          <>
+            <Button variant="outline" onClick={() => setNullifying(null)} disabled={busy}>Cancel</Button>
+            <Button
+              variant="destructive"
+              onClick={handleNullify}
+              loading={busy}
+              disabled={nullifyParts.length === 0 || nullifyReason.trim().length < 5}
+            >
+              Nullify
+            </Button>
+          </>
+        }
+      >
+        {nullifying && (
+          <div className="space-y-4">
+            <p className="text-sm text-gray-600">
+              <span className="font-medium text-gray-900">{nullifying.supervisor_name}</span>&apos;s approved submission for{' '}
+              <span className="font-medium text-gray-900">{nullifying.school_name}</span> will be voided, and the school
+              will go back to them to record again. If the school still holds that submission, the previous location or
+              principal on file is restored.
+            </p>
+            <fieldset className="space-y-2">
+              <legend className="text-sm font-medium text-gray-700 mb-1">What to nullify</legend>
+              {[
+                { part: 'location', label: 'Location', approved: nullifying.location_status === 'approved' },
+                { part: 'principal', label: 'Principal details', approved: nullifying.principal_status === 'approved' },
+              ].map(({ part, label, approved }) => (
+                <label key={part} className={`flex items-center gap-2 text-sm ${approved ? 'text-gray-800' : 'text-gray-400'}`}>
+                  <input
+                    type="checkbox"
+                    checked={nullifyParts.includes(part)}
+                    onChange={() => toggleNullifyPart(part)}
+                    disabled={!approved || busy}
+                  />
+                  {label}
+                  {!approved && <span className="text-xs">(nothing approved)</span>}
+                </label>
+              ))}
+            </fieldset>
+            <Textarea
+              label="Reason"
+              required
+              rows={3}
+              className="resize-none"
+              placeholder="e.g. Recorded at home, not at the school"
+              helperText="The supervisor sees this reason when they open the school again."
+              value={nullifyReason}
+              onChange={(e) => setNullifyReason(e.target.value)}
+              disabled={busy}
+              maxLength={500}
+            />
           </div>
         )}
       </Dialog>

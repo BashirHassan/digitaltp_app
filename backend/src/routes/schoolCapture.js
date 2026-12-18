@@ -38,6 +38,7 @@ router.get(`${base}/assignments/:id/timeline`, ...admin, controller.getAssignmen
 router.get(`${base}/activity`, ...admin, controller.getActivityLog);
 router.patch(`${base}/assignments/:id`, ...admin, validate(controller.schemas.reassign), controller.reassignAssignment);
 router.delete(`${base}/assignments/:id`, ...admin, controller.cancelAssignment);
+router.post(`${base}/assignments/:id/nullify`, ...admin, validate(controller.schemas.nullify), controller.nullifyCapture);
 
 router.get(`${base}/batches`, ...admin, controller.getBatches);
 router.post(`${base}/batches/:batchId/rollback`, ...admin, controller.rollbackBatch);

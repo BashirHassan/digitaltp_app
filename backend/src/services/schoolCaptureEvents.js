@@ -22,7 +22,7 @@ const COLUMNS = [
 const EVENT_TYPES = [
   'assigned', 'reassigned', 'cancelled', 'rolled_back',
   'location_submitted', 'principal_submitted',
-  'request_approved', 'request_rejected',
+  'request_approved', 'request_rejected', 'request_nullified',
 ];
 
 const toRow = (e) => [
